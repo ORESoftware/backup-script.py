@@ -37,20 +37,37 @@ def git(repo,*args, data=None, lock_warnings=False):
     return p.stdout.decode('utf-8','surrogateescape')
 
 def discover(root, external):
-    todo=[root]; seen=set(); repos=set()
-    while todo:
-        p=todo.pop().resolve(); s=p.stat(); key=(s.st_dev,s.st_ino)
-        if key in seen or (not external and not p.is_relative_to(root)): continue
-        seen.add(key)
-        bare=(p/'HEAD').is_file() and (p/'objects').is_dir() and (p/'refs').is_dir()
-        if (p/'.git').exists() or bare:
-            common=P(git(p,'rev-parse','--path-format=absolute','--git-common-dir').strip()).resolve()
-            if common not in repos:
-                repos.add(common); yield p,common
-            if bare: continue
-        with os.scandir(p) as entries:
-            for e in entries:
-                if e.name!='.git' and e.is_dir(follow_symlinks=True): todo.append(P(e.path))
+    todo=[root]; seen=set(); repos=set(); scanned=0; last=time.monotonic()
+    print(f'Scanning {root} for Git repositories...',flush=True)
+    while todo and not STOP.is_set():
+        candidate=todo.pop()
+        try:
+            p=candidate.resolve(); st=p.stat(); key=(st.st_dev,st.st_ino)
+            if key in seen or (not external and not p.is_relative_to(root)): continue
+            seen.add(key); scanned+=1
+            bare=(p/'HEAD').is_file() and (p/'objects').is_dir() and (p/'refs').is_dir()
+            if (p/'.git').exists() or bare:
+                try:
+                    common=P(git(p,'rev-parse','--path-format=absolute','--git-common-dir').strip()).resolve()
+                    if common not in repos:
+                        repos.add(common); yield p,common
+                except (OSError,RuntimeError) as e:
+                    print(f'WARNING discovery {p}: {e}',flush=True)
+                if bare: continue
+            with os.scandir(p) as entries:
+                for e in entries:
+                    if e.name=='.git': continue
+                    try:
+                        if e.is_dir(follow_symlinks=True): todo.append(P(e.path))
+                    except OSError as exc:
+                        print(f'WARNING skipping entry {e.path}: {exc}',flush=True)
+        except (OSError,RuntimeError) as e:
+            if candidate==root: raise
+            print(f'WARNING skipping directory {candidate}: {e}',flush=True)
+        if time.monotonic()-last>=5:
+            print(f'SCAN {scanned} directories; {len(repos)} repositories discovered; {len(todo)} pending',flush=True)
+            last=time.monotonic()
+    print(f'SCAN complete: {scanned} directories; {len(repos)} repositories discovered',flush=True)
 
 def plan(repo,common,prefix,salvage=False):
     if git(repo,'rev-parse','--is-shallow-repository').strip()=='true': raise RuntimeError('shallow clone; refusing incomplete backup')
