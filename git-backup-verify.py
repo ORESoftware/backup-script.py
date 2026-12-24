@@ -12,6 +12,7 @@ def git(repo,*args):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('root',nargs='?',default='~/codes')
+    p.add_argument('--verbose',action='store_true',help='also print successful verification entries')
     p.add_argument('--fast',action='store_true',help='verify recorded plans (default)')
     p.add_argument('--workers',type=int,default=24)
     p.add_argument('--manifest-dir',default='~/.git-backup-manifests')
@@ -79,12 +80,17 @@ def main():
         except Exception:
             return [dict(row,status='FAILED',error='remote query failed; inspect authentication or connectivity') for row,_ in items]
     print(f'{len(plans)} recorded destinations; {len(groups)} remote/repository contexts',flush=True)
+    for row in results:
+        print(row['status'],row['repo'],'['+row['remote']+']',row.get('error',''),flush=True)
+    for issue in issues:
+        print('WARNING',json.dumps(issue),flush=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=a.workers) as pool:
         fs=[pool.submit(check,url,items) for (url,repo),items in groups.items()]
         for f in concurrent.futures.as_completed(fs):
             for row in f.result():
                 results.append(row)
-                print(row['status'],row['repo'],'['+row['remote']+']', 'missing='+str(len(row.get('missing',[]))),flush=True)
+                if a.verbose or row['status']!='VERIFIED':
+                    print(row['status'],row['repo'],'['+row['remote']+']', 'missing='+str(len(row.get('missing',[]))),row.get('error',''),flush=True)
     counts={k:sum(r['status']==k for r in results) for k in ('VERIFIED','INCOMPLETE','FAILED')}
     report=dict(mode='recorded-plans-only',root=str(root),counts=counts,issues=issues,runs=runs,results=results)
     out=P(a.report).expanduser()
