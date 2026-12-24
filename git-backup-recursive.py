@@ -5,9 +5,23 @@ P=pathlib.Path
 ENV={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}
 ENV.update(GIT_TERMINAL_PROMPT='0',GIT_OPTIONAL_LOCKS='0',GIT_NO_REPLACE_OBJECTS='1',GIT_NO_LAZY_FETCH='1')
 
-def git(repo,*args, data=None):
+def git(repo,*args, data=None, lock_warnings=False):
     p=subprocess.run(['git','-C',str(repo),'-c','gc.auto=0','-c','maintenance.auto=false','-c','push.followTags=false',*args],input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=ENV)
-    if p.returncode: raise RuntimeError(f'git {args[0]} failed (exit {p.returncode})')
+    if lock_warnings:
+        diagnostics=(p.stderr+b'\n'+p.stdout).decode('utf-8','replace')
+        problems=[line for line in diagnostics.splitlines() if line.strip() and not line.startswith('Checking ')]
+        # Only accept the exact empty reference-lock diagnostic, never general badRefContent.
+        if p.returncode == 8 and problems and all(
+            line.startswith('error: refs/') and line.rstrip().endswith('.lock: badRefContent:')
+            for line in problems
+        ):
+            print(f'WARNING {repo}: {diagnostics.strip()}',file=sys.stderr,flush=True)
+            return p.stdout.decode('utf-8','surrogateescape')
+    if p.returncode:
+        detail=(p.stderr+b'\n'+p.stdout).decode('utf-8','replace').strip()
+        # Push diagnostics can contain credentials in URLs.
+        if args[0] in ('push','ls-remote'): detail='remote diagnostics withheld to avoid exposing credentials'
+        raise RuntimeError(f'git {args[0]} failed (exit {p.returncode}): {detail}')
     return p.stdout.decode('utf-8','surrogateescape')
 
 def discover(root, external):
@@ -30,7 +44,8 @@ def plan(repo,common,prefix):
     if git(repo,'rev-parse','--is-shallow-repository').strip()=='true': raise RuntimeError('shallow clone; refusing incomplete backup')
     if (common/'objects/info/alternates').exists(): raise RuntimeError('alternate object store; refusing possible cross-repository disclosure')
     if list((common/'objects/pack').glob('*.promisor')): raise RuntimeError('partial clone; refusing incomplete backup')
-    git(repo,'fsck','--full','--no-dangling')
+    print(f'Checking {repo}',flush=True)
+    git(repo,'fsck','--full','--no-dangling','--no-progress',lock_warnings=True)
     objects=dict(line.split() for line in git(repo,'cat-file','--batch-all-objects','--batch-check=%(objectname) %(objecttype)').splitlines())
     refs={}; result={}
     def add(label,oid):
@@ -100,6 +115,8 @@ def main():
                                 try: push(repo,url,refs,a.batch_size); record(**info,status='verified')
                                 except Exception as e: errors+=1; record(**info,status='failed',error=str(e)); print(f'ERROR: {e}',file=sys.stderr)
                 except Exception as e: errors+=1; record(repo=str(repo),status='failed',error=str(e)); print(f'ERROR {repo}: {e}',file=sys.stderr)
+        except KeyboardInterrupt:
+            record(status='interrupted'); print(f'Interrupted. Manifest: {manifest}',file=sys.stderr); return 130
         except Exception as e: errors+=1; record(status='scan-failed',error=str(e)); print(f'ERROR: {e}',file=sys.stderr)
     print(f'Manifest: {manifest}'); return bool(errors)
 if __name__=='__main__': sys.exit(main())
